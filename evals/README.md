@@ -74,7 +74,7 @@ Both `run_local` and `run_remote` (in `run.py`) iterate `(task × variant × rep
 
 **Remote (`run_remote`):**
 - Each iteration submits a `run_one_remote()` call to a `ThreadPoolExecutor` (max workers = `--parallel`, default 5).
-- `modal_runner.py` creates a fresh `modal.Sandbox` per iteration with the image, the secret named by `CULTIVAR_MODAL_SECRET` (default: `eval-sandbox-secrets`), and a `+60s` buffer on top of the agent's `--timeout`.
+- `modal_runner.py` creates a fresh `modal.Sandbox` per iteration with the image, the secret named by `CULTIVAR_MODAL_SECRET` (default: `eval-sandbox-secrets`), and a `+60s` buffer on top of the agent's `--timeout`. The image's Claude Code version can be pinned with `CULTIVAR_CLAUDE_CODE_VERSION`.
 - For `with-skill`, the skill is mounted into the image at `/workspace/.claude/skills/<name>/`; the agent's cwd is `/workspace/app/`.
 - `entry.py` runs inside the sandbox, imports the same `Runner` class, calls `.run()`, prints JSON to stdout. The orchestrator parses that and pulls workdir files out via per-file `sb.filesystem.read_bytes(path)`.
 

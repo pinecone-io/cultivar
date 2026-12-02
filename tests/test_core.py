@@ -2374,6 +2374,12 @@ class TestSandboxPassthroughEnv:
         )
         assert env == {"ANTHROPIC_IDENTITY_TOKEN": "fresh"}
 
+    def test_unset_names_listed(self):
+        from evals.remote.sandbox_env import unset_passthrough_names
+
+        env = {"CULTIVAR_SANDBOX_ENV_PASSTHROUGH": "SET, EMPTY,ABSENT", "SET": "x", "EMPTY": ""}
+        assert unset_passthrough_names(env) == ["EMPTY", "ABSENT"]
+
     def test_unreadable_token_file_raises_without_contents(self, tmp_path):
         from evals.remote.sandbox_env import SandboxEnvError
 
@@ -2395,8 +2401,63 @@ class TestSandboxPassthroughEnv:
             )
 
 
+class TestClaudeCodeVersionPin:
+    """CULTIVAR_CLAUDE_CODE_VERSION picks the Claude Code the sandbox image installs."""
+
+    def test_unset_installs_federation_floor(self):
+        from evals.remote.sandbox_env import claude_code_package
+
+        assert claude_code_package({}) == "@anthropic-ai/claude-code@>=2.1.318"
+
+    @pytest.mark.parametrize("version", ["2.1.238", "2.1.400-beta.1", " 2.1.318 "])
+    def test_exact_version_pinned(self, version):
+        from evals.remote.sandbox_env import claude_code_package
+
+        spec = claude_code_package({"CULTIVAR_CLAUDE_CODE_VERSION": version})
+        assert spec == f"@anthropic-ai/claude-code@{version.strip()}"
+
+    @pytest.mark.parametrize("version", ["latest", ">=2.1.318", "2.1", '2.1.318" && curl x', "^2.1.318"])
+    def test_non_exact_version_rejected(self, version):
+        from evals.remote.sandbox_env import SandboxEnvError, claude_code_package
+
+        with pytest.raises(SandboxEnvError, match="exact version"):
+            claude_code_package({"CULTIVAR_CLAUDE_CODE_VERSION": version})
+
+    @pytest.mark.parametrize(
+        "version,passthrough,warns",
+        [
+            ("2.1.238", "ANTHROPIC_FEDERATION_RULE_ID", True),
+            ("2.1.238", "PINECONE_API_KEY", False),
+            ("2.1.318", "ANTHROPIC_FEDERATION_RULE_ID", False),
+            ("2.2.0", "ANTHROPIC_FEDERATION_RULE_ID", False),
+            ("", "ANTHROPIC_FEDERATION_RULE_ID", False),
+        ],
+    )
+    def test_warns_only_for_federation_below_floor(self, version, passthrough, warns):
+        from evals.remote.sandbox_env import claude_code_pin_warning
+
+        env = {"CULTIVAR_CLAUDE_CODE_VERSION": version, "CULTIVAR_SANDBOX_ENV_PASSTHROUGH": passthrough}
+        assert bool(claude_code_pin_warning(env)) is warns
+
+    def test_image_installs_pinned_version(self, monkeypatch):
+        import importlib
+        import sys
+        from unittest.mock import MagicMock
+
+        fake_modal = MagicMock()
+        monkeypatch.setitem(sys.modules, "modal", fake_modal)
+        monkeypatch.setenv("CULTIVAR_CLAUDE_CODE_VERSION", "2.1.238")
+        monkeypatch.delitem(sys.modules, "evals.remote.modal_runner", raising=False)
+        try:
+            importlib.import_module("evals.remote.modal_runner")
+        finally:
+            sys.modules.pop("evals.remote.modal_runner", None)
+        installs = [a for c in fake_modal.mock_calls for a in c.args if isinstance(a, str) and "npm install" in a]
+        assert installs == ['npm install -g "@anthropic-ai/claude-code@2.1.238" @google/gemini-cli @github/copilot']
+
+
 class TestModalRunnerSecrets:
-    """run_one_remote's secrets list, with the modal module replaced by a mock."""
+    """Which secrets run_one_remote mounts, with the modal module replaced by a mock."""
 
     class _Stop(Exception):
         pass
@@ -2408,29 +2469,39 @@ class TestModalRunnerSecrets:
         from unittest.mock import MagicMock
 
         fake_modal = MagicMock()
-        fake_modal.Sandbox.create.side_effect = self._Stop
+        fake_modal.Secret.from_dict.side_effect = lambda d: ("dict-secret", dict(d))
         monkeypatch.setitem(sys.modules, "modal", fake_modal)
         monkeypatch.delitem(sys.modules, "evals.remote.modal_runner", raising=False)
         module = importlib.import_module("evals.remote.modal_runner")
         yield module, fake_modal
         sys.modules.pop("evals.remote.modal_runner", None)
 
-    def _secrets(self, modal_runner):
+    def _run(self, modal_runner, setup="", on_setup=None):
+        """Run until the agent exec, returning (create secrets, {exec kind: exec secrets})."""
+        from unittest.mock import MagicMock
+
         module, fake_modal = modal_runner
+        sb = fake_modal.Sandbox.create.return_value
+        seen = {}
+
+        def fake_exec(*args, secrets=None):
+            if args[0] == "python3":
+                seen["agent"] = secrets
+                raise self._Stop
+            seen["setup"] = secrets
+            if on_setup:
+                on_setup()
+            proc = MagicMock(returncode=0)
+            proc.stdout.read.return_value = ""
+            proc.stderr.read.return_value = ""
+            return proc
+
+        sb.exec.side_effect = fake_exec
         with pytest.raises(self._Stop):
-            module.run_one_remote(runner="claude", intent="x", variant="without-skill")
-        return fake_modal.Sandbox.create.call_args.kwargs["secrets"]
+            module.run_one_remote(runner="claude", intent="x", variant="without-skill", setup=setup)
+        return fake_modal.Sandbox.create.call_args.kwargs["secrets"], seen
 
-    def test_unset_keeps_only_named_secret(self, modal_runner, monkeypatch):
-        monkeypatch.delenv("CULTIVAR_SANDBOX_ENV_PASSTHROUGH", raising=False)
-        secrets = self._secrets(modal_runner)
-        _, fake_modal = modal_runner
-        assert secrets == [fake_modal.Secret.from_name.return_value]
-        fake_modal.Secret.from_dict.assert_not_called()
-
-    def test_passthrough_adds_dict_secret(self, modal_runner, monkeypatch, tmp_path):
-        token_file = tmp_path / "jwt"
-        token_file.write_text("jwt-value")
+    def _federation_env(self, monkeypatch, token_file):
         monkeypatch.setenv(
             "CULTIVAR_SANDBOX_ENV_PASSTHROUGH",
             "ANTHROPIC_FEDERATION_RULE_ID,ANTHROPIC_ORGANIZATION_ID,ANTHROPIC_IDENTITY_TOKEN_FILE",
@@ -2439,13 +2510,79 @@ class TestModalRunnerSecrets:
         monkeypatch.setenv("ANTHROPIC_ORGANIZATION_ID", "org-test")
         monkeypatch.setenv("ANTHROPIC_IDENTITY_TOKEN_FILE", str(token_file))
         monkeypatch.delenv("ANTHROPIC_IDENTITY_TOKEN", raising=False)
-        secrets = self._secrets(modal_runner)
+
+    def test_unset_mounts_only_named_secret(self, modal_runner, monkeypatch):
+        monkeypatch.delenv("CULTIVAR_SANDBOX_ENV_PASSTHROUGH", raising=False)
+        create_secrets, seen = self._run(modal_runner)
         _, fake_modal = modal_runner
-        fake_modal.Secret.from_dict.assert_called_once_with(
-            {
-                "ANTHROPIC_FEDERATION_RULE_ID": "fdrl_test",
-                "ANTHROPIC_ORGANIZATION_ID": "org-test",
-                "ANTHROPIC_IDENTITY_TOKEN": "jwt-value",
-            }
-        )
-        assert secrets == [fake_modal.Secret.from_name.return_value, fake_modal.Secret.from_dict.return_value]
+        assert create_secrets == [fake_modal.Secret.from_name.return_value]
+        assert seen == {"agent": None}
+        fake_modal.Secret.from_dict.assert_not_called()
+
+    def test_passthrough_goes_to_exec_not_create(self, modal_runner, monkeypatch, tmp_path):
+        token_file = tmp_path / "jwt"
+        token_file.write_text("jwt-value")
+        self._federation_env(monkeypatch, token_file)
+        create_secrets, seen = self._run(modal_runner)
+        _, fake_modal = modal_runner
+        assert create_secrets == [fake_modal.Secret.from_name.return_value]
+        assert seen["agent"] == [
+            (
+                "dict-secret",
+                {
+                    "ANTHROPIC_FEDERATION_RULE_ID": "fdrl_test",
+                    "ANTHROPIC_ORGANIZATION_ID": "org-test",
+                    "ANTHROPIC_IDENTITY_TOKEN": "jwt-value",
+                },
+            )
+        ]
+
+    def test_token_file_reread_for_each_exec(self, modal_runner, monkeypatch, tmp_path):
+        token_file = tmp_path / "jwt"
+        token_file.write_text("jwt-1")
+        self._federation_env(monkeypatch, token_file)
+        _, seen = self._run(modal_runner, setup="true", on_setup=lambda: token_file.write_text("jwt-2"))
+        assert seen["setup"][0][1]["ANTHROPIC_IDENTITY_TOKEN"] == "jwt-1"
+        assert seen["agent"][0][1]["ANTHROPIC_IDENTITY_TOKEN"] == "jwt-2"
+
+
+class TestRunRemotePassthroughPreflight:
+    """run_remote checks passthrough once, before importing Modal or starting sandboxes."""
+
+    @pytest.fixture(autouse=True)
+    def block_modal_runner(self, monkeypatch):
+        import sys
+
+        monkeypatch.setitem(sys.modules, "evals.remote.modal_runner", None)
+
+    def _run_remote(self, tmp_path):
+        from evals.run import run_remote
+
+        run_remote([], "claude", ["without-skill"], "", 1, 1, tmp_path, 1)
+
+    def test_missing_token_file_exits_before_any_sandbox(self, monkeypatch, tmp_path, capsys):
+        import typer
+
+        monkeypatch.setenv("CULTIVAR_SANDBOX_ENV_PASSTHROUGH", "ANTHROPIC_IDENTITY_TOKEN_FILE")
+        monkeypatch.setenv("ANTHROPIC_IDENTITY_TOKEN_FILE", str(tmp_path / "missing"))
+        with pytest.raises(typer.Exit):
+            self._run_remote(tmp_path)
+        assert "ANTHROPIC_IDENTITY_TOKEN_FILE" in capsys.readouterr().out
+
+    def test_unset_names_warn_then_continue(self, monkeypatch, tmp_path, capsys):
+        monkeypatch.setenv("CULTIVAR_SANDBOX_ENV_PASSTHROUGH", "ANTHROPIC_ORGANIZATION_ID,TYPO_VAR")
+        monkeypatch.setenv("ANTHROPIC_ORGANIZATION_ID", "org-test")
+        monkeypatch.delenv("TYPO_VAR", raising=False)
+        with pytest.raises(ImportError):
+            self._run_remote(tmp_path)
+        out = capsys.readouterr().out
+        assert "Warning" in out and "TYPO_VAR" in out and "ANTHROPIC_ORGANIZATION_ID" not in out
+
+    def test_invalid_claude_code_version_exits_before_any_sandbox(self, monkeypatch, tmp_path, capsys):
+        import typer
+
+        monkeypatch.delenv("CULTIVAR_SANDBOX_ENV_PASSTHROUGH", raising=False)
+        monkeypatch.setenv("CULTIVAR_CLAUDE_CODE_VERSION", "latest")
+        with pytest.raises(typer.Exit):
+            self._run_remote(tmp_path)
+        assert "CULTIVAR_CLAUDE_CODE_VERSION" in capsys.readouterr().out

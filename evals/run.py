@@ -260,6 +260,30 @@ def run_remote(tasks, runner_name, variants, skill_dir, max_turns, repeat, run_d
     from rich.table import Table
     from rich.text import Text
 
+    from evals.remote.sandbox_env import (
+        PASSTHROUGH_VAR,
+        SandboxEnvError,
+        claude_code_pin_warning,
+        sandbox_passthrough_env,
+        unset_passthrough_names,
+    )
+
+    try:
+        sandbox_passthrough_env()
+    except SandboxEnvError as e:
+        typer.echo(f"Error: {PASSTHROUGH_VAR}: {e}")
+        raise typer.Exit(1) from None
+    try:
+        pin_warning = claude_code_pin_warning()
+    except SandboxEnvError as e:
+        typer.echo(f"Error: {e}")
+        raise typer.Exit(1) from None
+    if pin_warning:
+        typer.echo(f"Warning: {pin_warning}")
+    unset = unset_passthrough_names()
+    if unset:
+        typer.echo(f"Warning: {PASSTHROUGH_VAR} names unset or empty variables, not passed: {', '.join(unset)}")
+
     from evals.remote.modal_runner import run_one_remote
 
     console = Console()

@@ -12,7 +12,7 @@ from pathlib import Path
 
 import modal
 
-from evals.remote.sandbox_env import sandbox_passthrough_env
+from evals.remote.sandbox_env import claude_code_package, sandbox_passthrough_env
 
 # Name of the Modal secret mounted into each sandbox. Override with env var
 # to use a different secret name without patching the source.
@@ -31,7 +31,8 @@ eval_image = (
         "curl -fsSL https://deb.nodesource.com/setup_22.x | bash -",
         "apt-get install -y nodejs",
     )
-    .run_commands("npm install -g @anthropic-ai/claude-code @google/gemini-cli @github/copilot")
+    # Modal caches a layer per distinct command, so each pinned version gets its own image.
+    .run_commands(f'npm install -g "{claude_code_package()}" @google/gemini-cli @github/copilot')
     .pip_install("pyyaml")
     .add_local_dir(str(EVALS_DIR / "runners"), remote_path="/workspace/evals/runners")
     .add_local_file(str(EVALS_DIR / "remote" / "entry.py"), remote_path="/workspace/evals/remote/entry.py")
@@ -63,9 +64,6 @@ def run_one_remote(
 ) -> dict:
     """Run a single eval task in a Modal sandbox. Returns the runner result dict."""
     secrets = [modal.Secret.from_name(SECRET_NAME)]
-    passthrough = sandbox_passthrough_env()
-    if passthrough:
-        secrets.append(modal.Secret.from_dict({**passthrough}))
     image = eval_image
 
     # Bake skill files into the image if needed
@@ -94,10 +92,17 @@ def run_one_remote(
     )
     t_sandbox = time.time()
 
+    def exec_with_passthrough(*args: str):
+        # Read per exec, not at create: the image build and setup can outlast a
+        # short-lived CI identity token, and a refreshed token file reaches each command.
+        passthrough = sandbox_passthrough_env()
+        extra = [modal.Secret.from_dict({**passthrough})] if passthrough else None
+        return sb.exec(*args, secrets=extra)
+
     try:
         # Run setup command inside sandbox
         if setup:
-            p = sb.exec("bash", "-c", setup)
+            p = exec_with_passthrough("bash", "-c", setup)
             p.stdout.read()  # drain pipe so wait() doesn't block
             setup_stderr = p.stderr.read()
             p.wait()
@@ -142,7 +147,7 @@ def run_one_remote(
             cmd_args.extend(["--extra-tools", ",".join(extra_tools)])
         if model:
             cmd_args.extend(["--model", model])
-        p = sb.exec(*cmd_args)
+        p = exec_with_passthrough(*cmd_args)
         stdout = p.stdout.read()
         stderr = p.stderr.read()
         p.wait()
@@ -167,7 +172,7 @@ def run_one_remote(
         # Run verify inside sandbox, from the same dir the agent wrote files
         # into (the sandbox's own default workdir is /workspace, not workdir_src)
         if verify:
-            p = sb.exec("bash", "-c", f"cd {workdir_src} && {verify}")
+            p = exec_with_passthrough("bash", "-c", f"cd {workdir_src} && {verify}")
             verify_stdout = p.stdout.read()
             verify_stderr = p.stderr.read()
             p.wait()
@@ -197,7 +202,7 @@ def run_one_remote(
 
         # Run teardown inside sandbox
         if teardown:
-            p = sb.exec("bash", "-c", teardown)
+            p = exec_with_passthrough("bash", "-c", teardown)
             p.stdout.read()
             p.wait()
         t_teardown = time.time()
